@@ -1,5 +1,196 @@
-"""Training CLI: python -m highlights.train --config configs/spotting.yaml [--max-steps N]."""
+"""Training CLI.
+
+    # Full run (Kaggle GPU)
+    python -m highlights.train --config configs/spotting.yaml
+
+    # CPU smoke test on synthetic data, no download needed (= make smoke)
+    python -m highlights.train --config configs/spotting.yaml --synthetic --max-steps 20
+
+    # Smoke test on real data: 2 games per split
+    python -m highlights.train --config configs/spotting.yaml --max-games 2 --max-steps 20
+
+The best checkpoint (lowest validation loss for now) is saved to
+``<checkpoint_dir>/best.pt``. Step 4 swaps that for the official average-mAP.
+"""
 
 from __future__ import annotations
 
-# TODO: implement (see CLAUDE.md build order).
+import argparse
+import json
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+
+from highlights.config import load_config
+from highlights.data.dataset import (
+    NUM_CLASSES,
+    SpottingWindowDataset,
+    list_games,
+    load_halves,
+    make_synthetic_halves,
+)
+from highlights.models.spotting import build_model
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Train the action-spotting model.")
+    p.add_argument("--config", default="configs/spotting.yaml")
+    p.add_argument("--max-steps", type=int, default=None, help="stop after N optimizer steps")
+    p.add_argument("--max-games", type=int, default=None, help="use only N games per split")
+    p.add_argument("--synthetic", action="store_true", help="fake data; no download needed")
+    p.add_argument("--device", default=None, help="cuda / mps / cpu (default: auto)")
+    p.add_argument("--checkpoint-dir", default=None, help="override paths.checkpoint_dir")
+    return p.parse_args(argv)
+
+
+def set_seed(seed: int) -> None:
+    """Fix all random number generators so two runs with the same config match."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def pick_device(requested: str | None) -> torch.device:
+    if requested:
+        return torch.device(requested)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def build_datasets(
+    cfg: dict[str, Any], synthetic: bool, max_games: int | None
+) -> tuple[SpottingWindowDataset, SpottingWindowDataset]:
+    """Create the train and validation window datasets from config."""
+    fps = cfg["features"]["fps"]
+    ds_kwargs = dict(
+        fps=fps,
+        window_seconds=cfg["model"]["window_seconds"],
+        target_radius_seconds=cfg["model"]["target_radius_seconds"],
+        stride_seconds=cfg["train"]["stride_seconds"],
+    )
+    if synthetic:
+        dim = cfg["features"]["dim"]
+        train_halves = make_synthetic_halves(num_halves=6, dim=dim, fps=fps, seed=0)
+        val_halves = make_synthetic_halves(num_halves=2, dim=dim, fps=fps, seed=1)
+    else:
+        root, feat = cfg["paths"]["soccernet_dir"], cfg["features"]["file_name"]
+        halves = {}
+        for name in ("train", "valid"):
+            games = [g for s in cfg["splits"][name] for g in list_games(s)]
+            halves[name] = load_halves(root, games[:max_games] if max_games else games, feat)
+        train_halves, val_halves = halves["train"], halves["valid"]
+    return SpottingWindowDataset(train_halves, **ds_kwargs), SpottingWindowDataset(
+        val_halves, **ds_kwargs
+    )
+
+
+def compute_pos_weight(ds: SpottingWindowDataset, max_weight: float) -> torch.Tensor:
+    """Per-class weight for positive examples in the loss.
+
+    Why: events are rare. If ~0.1% of windows are "Goal", a model that always says
+    "no goal" is 99.9% accurate and learns nothing. ``pos_weight = negatives / positives``
+    makes each missed goal cost as much as all the correctly-ignored non-goals together.
+    It's capped at ``max_weight`` so ultra-rare classes (red cards) don't make training unstable.
+    """
+    p = ds.positive_fraction()
+    w = np.where(p > 0, (1 - p) / np.maximum(p, 1e-8), max_weight)
+    return torch.tensor(np.clip(w, 1.0, max_weight), dtype=torch.float32)
+
+
+def run_epoch(
+    model: nn.Module,
+    loader: DataLoader,
+    loss_fn: nn.Module,
+    device: torch.device,
+    optimizer: torch.optim.Optimizer | None = None,
+    max_steps: int | None = None,
+) -> tuple[float, int]:
+    """One pass over ``loader``. Trains if ``optimizer`` is given, else evaluates.
+
+    Returns (mean loss, number of batches processed).
+    """
+    training = optimizer is not None
+    model.train(training)  # turns dropout on for training, off for evaluation
+    total, steps = 0.0, 0
+    with torch.set_grad_enabled(training):
+        for windows, targets in loader:
+            windows, targets = windows.to(device), targets.to(device)
+            loss = loss_fn(model(windows), targets)
+            if training:
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+            total += loss.item()
+            steps += 1
+            if max_steps is not None and steps >= max_steps:
+                break
+    return total / max(steps, 1), steps
+
+
+def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Full training loop. Returns a summary dict (also written to history.json)."""
+    tcfg = cfg["train"]
+    set_seed(tcfg["seed"])
+    device = pick_device(args.device)
+
+    train_ds, val_ds = build_datasets(cfg, args.synthetic, args.max_games)
+    workers = 0 if args.synthetic else tcfg["num_workers"]
+    train_loader = DataLoader(
+        train_ds, batch_size=tcfg["batch_size"], shuffle=True, num_workers=workers
+    )
+    val_loader = DataLoader(val_ds, batch_size=tcfg["batch_size"], num_workers=workers)
+    print(f"device={device} train_windows={len(train_ds)} val_windows={len(val_ds)}")
+
+    model = build_model(cfg, NUM_CLASSES).to(device)
+    pos_weight = compute_pos_weight(train_ds, tcfg["max_pos_weight"]).to(device)
+    # BCEWithLogits = sigmoid + binary cross-entropy in one numerically stable step,
+    # applied independently to each of the 17 classes (multi-label).
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+    optimizer = torch.optim.Adam(
+        model.parameters(), lr=tcfg["lr"], weight_decay=tcfg.get("weight_decay", 0.0)
+    )
+
+    out_dir = Path(args.checkpoint_dir or cfg["paths"]["checkpoint_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    best_val, history, steps_done = float("inf"), [], 0
+    epochs = tcfg["epochs"]
+
+    for epoch in range(1, epochs + 1):
+        t0 = time.time()
+        remaining = None if args.max_steps is None else args.max_steps - steps_done
+        train_loss, n = run_epoch(model, train_loader, loss_fn, device, optimizer, remaining)
+        steps_done += n
+        val_loss, _ = run_epoch(model, val_loader, loss_fn, device)
+        history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss})
+        print(
+            f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
+            f"val_loss={val_loss:.4f} ({time.time() - t0:.1f}s)"
+        )
+        if val_loss < best_val:
+            best_val = val_loss
+            torch.save(
+                {"model_state": model.state_dict(), "config": cfg, "epoch": epoch,
+                 "val_loss": val_loss},
+                out_dir / "best.pt",
+            )
+        if args.max_steps is not None and steps_done >= args.max_steps:
+            break
+
+    summary = {"best_val_loss": best_val, "steps": steps_done, "history": history}
+    (out_dir / "history.json").write_text(json.dumps(summary, indent=2))
+    print(f"best val_loss={best_val:.4f}; checkpoint at {out_dir / 'best.pt'}")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> dict[str, Any]:
+    args = parse_args(argv)
+    return train(load_config(args.config), args)
+
+
+if __name__ == "__main__":
+    main()

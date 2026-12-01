@@ -13,8 +13,8 @@ data:
 train:
 	$(PY) -m highlights.train --config $(SPOT_CFG)
 
-smoke:  ## CPU smoke test: a few steps on 1-2 games
-	$(PY) -m highlights.train --config $(SPOT_CFG) --max-steps 20
+smoke:  ## CPU smoke test on synthetic data (no download needed)
+	$(PY) -m highlights.train --config $(SPOT_CFG) --synthetic --max-steps 20 --checkpoint-dir outputs/smoke
 
 eval:
 	$(PY) -m highlights.evaluate --config $(SPOT_CFG)

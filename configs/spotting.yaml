@@ -17,14 +17,19 @@ splits:
   test: [test]
 
 model:
-  name: netvladpp          # or: transformer
+  name: netvladpp          # only option for now; a small transformer may be added later
   window_seconds: 15       # 15 s * 2 fps = 30 feature frames per window
-  vocab_size: 64
+  target_radius_seconds: 2 # window labelled 1 if the event is within ±2 s of its centre
+  vocab_size: 64           # NetVLAD clusters in total (32 before the centre + 32 after)
+  dropout: 0.4
 
 train:
   batch_size: 256
   lr: 1.0e-3
   epochs: 30
+  weight_decay: 0.0
+  stride_seconds: 1        # one training window every 1 s of match time
+  max_pos_weight: 50       # cap on the rare-class loss weight (see train.compute_pos_weight)
   seed: 42
   num_workers: 2
 

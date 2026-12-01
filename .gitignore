@@ -1,0 +1,38 @@
+# Data, weights, outputs — never commit (large / licensed under SoccerNet NDA)
+/data/
+/models/
+/outputs/
+wandb/
+mlruns/
+*.mp4
+*.mkv
+*.avi
+*.npy
+*.pt
+*.pth
+*.pkl
+
+# Secrets
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+build/
+dist/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Claude-authored notes (local only)
+CLAUDE.md
+docs/

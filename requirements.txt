@@ -1,0 +1,13 @@
+# Mirrors pyproject.toml extras; used by Kaggle/Colab and Hugging Face Spaces.
+numpy
+pyyaml
+tqdm
+torch
+SoccerNet
+scikit-learn
+wandb
+opencv-python-headless
+ffmpeg-python
+gradio
+pytest
+ruff

@@ -1,0 +1,37 @@
+# Action-spotting training config.
+paths:
+  soccernet_dir: data/soccernet
+  checkpoint_dir: models
+  results_dir: results
+
+features:
+  # SoccerNet pre-extracted ResNet-152 features, PCA-reduced to 512 dims, at 2 fps.
+  # VERIFY the exact filename against the official sn-spotting repo before training.
+  file_name: ResNET_TF2_PCA512.npy
+  fps: 2
+  dim: 512
+
+splits:
+  train: [train]
+  valid: [valid]
+  test: [test]
+
+model:
+  name: netvladpp          # or: transformer
+  window_seconds: 15       # 15 s * 2 fps = 30 feature frames per window
+  vocab_size: 64
+
+train:
+  batch_size: 256
+  lr: 1.0e-3
+  epochs: 30
+  seed: 42
+  num_workers: 2
+
+postprocess:
+  nms_window_seconds: 20   # suppress same-class detections within this window
+  default_threshold: 0.5
+
+logging:
+  wandb: false
+  project: soccer-highlights

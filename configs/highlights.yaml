@@ -1,0 +1,16 @@
+# Which spotted events become part of the reel, and how much context around each.
+classes:
+  Goal:              {pre: 10, post: 8, threshold: 0.5}
+  Penalty:           {pre: 6,  post: 8, threshold: 0.5}
+  Shots on target:   {pre: 6,  post: 4, threshold: 0.6}
+  Shots off target:  {pre: 6,  post: 3, threshold: 0.7}
+  Red card:          {pre: 6,  post: 5, threshold: 0.5}
+  Yellow card:       {pre: 5,  post: 4, threshold: 0.6}
+
+reel:
+  max_seconds: 180
+  output_dir: outputs
+  stream_copy: true        # fast, but cuts snap to keyframes; set false for frame-accurate re-encode
+
+app:
+  max_upload_minutes: 10

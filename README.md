@@ -112,7 +112,14 @@ phone from the sideline**. Expect it to work worse, for concrete reasons:
    (e.g. VideoMAE) fine-tuned end to end. Motion matters more when there are no replays.
 4. **Audio:** whistles and shouts exist in amateur footage too and are a cheap extra signal.
 
-The app also runs a feature sanity check and warns when uploaded footage looks unlike the
+**A first measurement.** I ran the extractor on two CC BY-SA clips filmed from the stands
+at France v Germany (2018), which is close to the amateur setup: one handheld camera, no cuts.
+99.9% of feature values fall within 5 SoccerNet standard deviations, so the pipeline produces
+in-distribution numbers. But the top PCA dimensions sit **1–3 standard deviations off
+SoccerNet's average** for the whole clip. The footage is measurably "not broadcast", and a
+fine-tuned model would need to absorb that shift.
+
+The app runs the same sanity check and warns when uploaded footage looks unlike the
 training distribution.
 
 ## How to run
@@ -120,7 +127,7 @@ training distribution.
 ### Local
 
 ```bash
-python3.11 -m venv ~/.venvs/reel-haul && source ~/.venvs/reel-haul/bin/activate
+python3.12 -m venv ~/.venvs/reel-haul && source ~/.venvs/reel-haul/bin/activate
 make install          # pip install -e ".[train,video,app,dev]"
 make test-fast        # unit tests (~10 s)
 make test             # + real ResNet-152 test (downloads ~240 MB of weights once)
@@ -168,7 +175,8 @@ The Space runs on the free CPU tier. Uploads are capped at 10 minutes
   frame-by-frame comparison against official features needs a SoccerNet video (NDA); the
   test for it is ready in [`tests/test_features.py`](tests/test_features.py).
 - **Stream-copy cuts** snap to keyframes, so clips may start a second or two early. Set
-  `stream_copy: false` for frame-accurate (slower) cuts.
+  `stream_copy: false` for frame-accurate (slower) cuts. Sources whose codec can't go into
+  .mp4 (e.g. Theora .ogv, VP8/VP9 .webm) automatically fall back to re-encoding.
 - **Next:** fine-tune on labelled amateur games, video-model features, configurable reel
   length / music / captions in the UI, experiment dashboard.
 

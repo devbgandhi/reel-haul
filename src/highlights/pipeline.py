@@ -58,7 +58,7 @@ def validate_video(path: str | Path, max_minutes: float | None) -> float:
         info = video_info(path)
     except ValueError as e:
         raise VideoRejected(
-            "Couldn't read this video. Please upload an MP4, MOV, MKV or AVI file."
+            "Couldn't read this video. Please upload an MP4, MOV, MKV, AVI, WebM or OGV file."
         ) from e
     if info.num_frames <= 0 or info.fps <= 0:
         raise VideoRejected("This video has no readable frames. Is the file complete?")

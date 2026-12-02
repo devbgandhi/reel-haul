@@ -82,7 +82,7 @@ def build_ui() -> gr.Blocks:
             "Upload a soccer match video. A model trained on SoccerNet spots goals, shots, "
             "penalties and cards, then FFmpeg cuts them into one highlight reel.\n\n"
             f"Runs on a free CPU, so keep clips **≤ {MAX_MIN:g} minutes** "
-            "(processing takes a few minutes). MP4, MOV, MKV or AVI."
+            "(processing takes a few minutes). MP4, MOV, MKV, AVI, WebM or OGV."
         )
         with gr.Row():
             with gr.Column():

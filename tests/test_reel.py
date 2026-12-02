@@ -84,3 +84,16 @@ def test_make_reel_with_no_events_writes_no_video(tmp_path) -> None:
     assert make_reel(src, [], CFG, out) == []
     assert not out.exists()
     assert json.loads((tmp_path / "events.json").read_text()) == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_stream_copy_falls_back_to_reencode_for_webm(tmp_path) -> None:
+    """VP8 (like Theora in .ogv) can't be stream-copied into .mp4; make_reel must re-encode
+    instead of failing."""
+    src = tmp_path / "match.webm"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                    "-i", "testsrc=duration=30:size=160x120:rate=10",
+                    "-c:v", "libvpx", "-g", "10", str(src)], check=True)
+    out = tmp_path / "reel.mp4"
+    clips = make_reel(src, [det("Goal", 15, 0.9)], CFG, out, stream_copy=True)
+    assert out.exists() and abs(probe_duration(out) - clips[0].duration) < 1.5

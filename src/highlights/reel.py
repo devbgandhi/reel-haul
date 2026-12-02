@@ -217,6 +217,20 @@ def make_reel(
     if not clips:
         return []
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _cut_and_join(video, clips, out_path, stream_copy)
+    except RuntimeError:
+        if not stream_copy:
+            raise
+        # Stream copy fails when the source codec can't live in the output container,
+        # e.g. Theora/Vorbis (.ogv) or VP9 (.webm) copied into .mp4. Re-encoding to H.264/AAC
+        # always works, just slower. All parts must be redone so their codecs match for concat.
+        _cut_and_join(video, clips, out_path, stream_copy=False)
+    return clips
+
+
+def _cut_and_join(video: str | Path, clips: Sequence[Clip], out_path: Path,
+                  stream_copy: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         parts = []
         for i, clip in enumerate(clips):
@@ -224,4 +238,3 @@ def make_reel(
             cut_clip(video, clip, part, stream_copy)
             parts.append(part)
         concat_clips(parts, out_path)
-    return clips

@@ -5,7 +5,7 @@ HL_CFG ?= configs/highlights.yaml
 # hidden, and Python 3.13+ then silently skips it.
 export PYTHONPATH := src
 
-.PHONY: install data pca train smoke eval extract reel demo space test test-fast lint format
+.PHONY: install data pca train smoke eval tune ablation extract reel demo space test test-fast lint format
 
 install:
 	$(PY) -m pip install -e ".[train,video,app,dev]"
@@ -24,6 +24,12 @@ smoke:  ## CPU smoke test on synthetic data (no download needed)
 
 eval:
 	$(PY) -m highlights.evaluate --config $(SPOT_CFG)
+
+tune:  ## pick reel thresholds per class on validation (target precision 0.8)
+	$(PY) -m highlights.evaluate --config $(SPOT_CFG) --split valid --tune-thresholds
+
+ablation:  ## train each variant in experiments.ABLATIONS → results/ablation.md (GPU, hours)
+	$(PY) -m highlights.experiments run
 
 extract:  ## make extract VIDEO=path/to/match.mp4
 	$(PY) -m highlights.features.extract $(VIDEO) --config $(SPOT_CFG)

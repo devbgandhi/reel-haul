@@ -51,9 +51,9 @@ flowchart LR
 |---|---|---|
 | Features | [`features/extract.py`](src/highlights/features/extract.py) | Reproduce SoccerNet's extractor *exactly* (see below) |
 | Model | [`models/spotting.py`](src/highlights/models/spotting.py) | NetVLAD++, the official baseline, so results are comparable |
-| Training | [`train.py`](src/highlights/train.py) | Weighted BCE for rare events; checkpoint picked by val average-mAP |
+| Training | [`train.py`](src/highlights/train.py) | Weighted BCE with Gaussian targets; LR decay + early stopping; checkpoint picked by val average-mAP |
 | Evaluation | [`evaluate.py`](src/highlights/evaluate.py) | Official SoccerNet scorer, not a re-implementation |
-| Post-processing | [`postprocess.py`](src/highlights/postprocess.py) | Threshold 0 for mAP; strict per-class thresholds for the reel |
+| Post-processing | [`postprocess.py`](src/highlights/postprocess.py) | Threshold 0 for mAP; per-class reel thresholds tuned on validation for 80% precision |
 | Reel | [`reel.py`](src/highlights/reel.py) | Merge overlaps; keep most confident events under the length cap; play in match order |
 
 ### The gotcha: feature consistency
@@ -89,6 +89,26 @@ Published reference points on the SoccerNet-v2 **test** split, from the official
 \* Ablation reported in the sn-spotting benchmark README, which doesn't state the split.
 It's still the fairest comparison, because it is NetVLAD++ on the same PCA-512 features we use.
 Per-class notes on weak classes will be added once the numbers are in.
+
+## Improving accuracy: measured, not assumed
+
+Each change is a config switch, and [`experiments.py`](src/highlights/experiments.py) trains
+one variant per change so its effect on validation average-mAP is measured
+(`make ablation` → `results/ablation.md`):
+
+| Change | Why it should help | Switch |
+|---|---|---|
+| LR decay + early stopping | The official recipe trains until val stops improving; a fixed 30 epochs likely undertrains | `train.lr_patience`, `train.early_stop_patience` |
+| Gaussian targets | Hard ±2 s labels call a window 2 s off "100% goal"; soft labels reward the exact moment (tight metric) | `model.target_shape` |
+| Temporal transformer, 30 s window | Attention knows *when* each frame happened, not just before/after the centre | `model.name=transformer` |
+| Score smoothing before NMS | Removes one-frame noise spikes; tuned at eval time, no retraining | `postprocess.smooth_seconds` |
+| Validation-tuned reel thresholds | Replaces hand-picked cut-offs with "≥ 80% of shown goals are real" | `make tune` |
+
+Results: _pending the Kaggle run_. Variants that don't beat the baseline get reported as
+such, not dropped.
+
+Not tried, on purpose: SoccerNet's full 2048-d features (+2.7 published) are about four
+times the size of the PCA-512 ones and don't fit Kaggle's free disk.
 
 ## Domain gap: broadcast vs. amateur footage
 
@@ -154,6 +174,8 @@ Download `best.pt` from the Output tab into `models/`.
 | `make smoke` | 20-step CPU training run on synthetic data |
 | `make train` | Full training (GPU) |
 | `make eval` | Official tight + loose average-mAP → `results/results_table.md` |
+| `make tune` | Per-class reel thresholds on validation → `results/tuned_thresholds.json` |
+| `make ablation` | Train each improvement separately → `results/ablation.md` |
 
 ### Hugging Face Spaces demo
 

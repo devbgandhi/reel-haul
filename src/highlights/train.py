@@ -34,7 +34,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from highlights.config import load_config
+from highlights.config import apply_overrides, load_config
 from highlights.data.dataset import (
     NUM_CLASSES,
     HalfMatch,
@@ -55,6 +55,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--synthetic", action="store_true", help="fake data; no download needed")
     p.add_argument("--device", default=None, help="cuda / mps / cpu (default: auto)")
     p.add_argument("--checkpoint-dir", default=None, help="override paths.checkpoint_dir")
+    p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                   help="config overrides, e.g. --set train.epochs=100 model.name=transformer")
     return p.parse_args(argv)
 
 
@@ -84,6 +86,7 @@ def build_datasets(
         window_seconds=cfg["model"]["window_seconds"],
         target_radius_seconds=cfg["model"]["target_radius_seconds"],
         stride_seconds=cfg["train"]["stride_seconds"],
+        target_shape=cfg["model"].get("target_shape", "hard"),
     )
     if synthetic:
         dim = cfg["features"]["dim"]
@@ -158,6 +161,7 @@ def validation_map(
     preds = predict_halves(
         model, val_halves, cfg["features"]["fps"], cfg["model"]["window_seconds"],
         pp["nms_window_seconds"], pp["eval_threshold"], device, cfg["train"]["batch_size"],
+        pp.get("smooth_seconds", 0.0),
     )
     labels_root = None if synthetic else cfg["paths"]["soccernet_dir"]
     results = official_average_map(val_halves, preds, (metric,), labels_root,
@@ -188,12 +192,23 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         model.parameters(), lr=tcfg["lr"], weight_decay=tcfg.get("weight_decay", 0.0)
     )
 
+    # Learning-rate decay, as in the official baseline: when val mAP stops improving for
+    # `lr_patience` evaluations, multiply the LR by `lr_factor`. Example: lr 1e-3 for the
+    # big early gains, then 1e-4 to settle into a good minimum without overshooting it.
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=tcfg.get("lr_factor", 0.1),
+        patience=tcfg.get("lr_patience", 5),
+    )
+    early_stop = tcfg.get("early_stop_patience")  # evaluations without improvement
+    min_lr = float(tcfg.get("min_lr", 0.0))
+
     out_dir = Path(args.checkpoint_dir or cfg["paths"]["checkpoint_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     epochs, every = tcfg["epochs"], cfg["eval"]["every_n_epochs"]
     metric = cfg["eval"]["val_metric"]
     # Higher mAP is better. -inf means "nothing saved yet", so the first epoch always saves.
     best_map, best_epoch, history, steps_done = float("-inf"), 0, [], 0
+    evals_since_best = 0
 
     for epoch in range(1, epochs + 1):
         t0 = time.time()
@@ -205,13 +220,17 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         # Always evaluate on the final epoch so a checkpoint is guaranteed to exist.
         do_map = epoch % every == 0 or stop or epoch == epochs
         val_map = validation_map(model, cfg, val_halves, device, args.synthetic) if do_map else None
+        lr = optimizer.param_groups[0]["lr"]
         history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss,
-                        f"val_{metric}_avg_mAP": val_map})
+                        f"val_{metric}_avg_mAP": val_map, "lr": lr})
         map_str = f" val_{metric}_mAP={100 * val_map:.2f}" if val_map is not None else ""
         print(
             f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
-            f"val_loss={val_loss:.4f}{map_str} ({time.time() - t0:.1f}s)"
+            f"val_loss={val_loss:.4f}{map_str} lr={lr:.0e} ({time.time() - t0:.1f}s)"
         )
+        if val_map is not None:
+            scheduler.step(val_map)
+            evals_since_best = 0 if val_map > best_map else evals_since_best + 1
         if val_map is not None and val_map > best_map:
             best_map, best_epoch = val_map, epoch
             torch.save(
@@ -219,11 +238,18 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
                  "val_loss": val_loss, f"val_{metric}_avg_mAP": val_map},
                 out_dir / "best.pt",
             )
+        if early_stop is not None and evals_since_best >= early_stop:
+            print(f"early stop: no val {metric} mAP gain in {early_stop} evaluations")
+            stop = True
+        if optimizer.param_groups[0]["lr"] < min_lr:
+            print(f"early stop: learning rate fell below {min_lr:g}")
+            stop = True
         if stop:
             break
 
     summary = {f"best_val_{metric}_avg_mAP": best_map, "best_epoch": best_epoch,
-               "steps": steps_done, "history": history}
+               "steps": steps_done, "overrides": list(getattr(args, "set", []) or []),
+               "history": history}
     (out_dir / "history.json").write_text(json.dumps(summary, indent=2))
     print(f"best val {metric} average-mAP={100 * best_map:.2f} (epoch {best_epoch}); "
           f"checkpoint at {out_dir / 'best.pt'}")
@@ -232,7 +258,7 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
-    return train(load_config(args.config), args)
+    return train(apply_overrides(load_config(args.config), args.set), args)
 
 
 if __name__ == "__main__":

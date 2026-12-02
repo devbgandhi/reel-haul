@@ -21,3 +21,29 @@ def load_config(path: str | Path) -> dict[str, Any]:
     if not isinstance(cfg, dict):
         raise ValueError(f"Config {path} must be a YAML mapping, got {type(cfg).__name__}")
     return cfg
+
+
+def apply_overrides(cfg: dict[str, Any], overrides: list[str] | None) -> dict[str, Any]:
+    """Apply ``section.key=value`` overrides from the command line, in place.
+
+    Lets one config file drive many experiments without copying it:
+        --set train.epochs=100 model.name=transformer model.window_seconds=30
+
+    Values are parsed as YAML, so ``100`` becomes an int, ``1e-4`` a float, ``true`` a bool.
+    """
+    for item in overrides or []:
+        key, sep, raw = item.partition("=")
+        if not sep:
+            raise ValueError(f"Override {item!r} must look like section.key=value")
+        *parents, leaf = key.split(".")
+        node = cfg
+        for p in parents:
+            node = node.setdefault(p, {})
+        value = yaml.safe_load(raw)
+        if isinstance(value, str):  # YAML 1.1 reads "1e-4" as a string; try a number
+            try:
+                value = float(value)
+            except ValueError:
+                pass
+        node[leaf] = value
+    return cfg

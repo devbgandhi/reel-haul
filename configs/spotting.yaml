@@ -24,16 +24,26 @@ splits:
   test: [test]
 
 model:
-  name: netvladpp          # only option for now; a small transformer may be added later
+  name: netvladpp          # netvladpp (official baseline) | transformer (see models/spotting.py)
   window_seconds: 15       # 15 s * 2 fps = 30 feature frames per window
-  target_radius_seconds: 2 # window labelled 1 if the event is within ±2 s of its centre
+  target_radius_seconds: 2 # window labelled positive if the event is within ±2 s of its centre
+  target_shape: gaussian   # hard = 1 anywhere in ±2 s; gaussian = 1 at the event, fading to 0
   vocab_size: 64           # NetVLAD clusters in total (32 before the centre + 32 after)
   dropout: 0.4
+  transformer:             # only used when name: transformer
+    d_model: 256
+    num_layers: 2
+    num_heads: 4
+    dropout: 0.2
 
 train:
   batch_size: 256
   lr: 1.0e-3
-  epochs: 30
+  epochs: 100              # upper bound; early stopping usually ends the run sooner
+  lr_patience: 5           # val-mAP evaluations without gain before LR is multiplied by lr_factor
+  lr_factor: 0.1
+  min_lr: 1.0e-6           # stop once the LR has decayed this far (nothing left to learn)
+  early_stop_patience: 12  # stop after this many val-mAP evaluations without a new best
   weight_decay: 0.0
   stride_seconds: 1        # one training window every 1 s of match time
   max_pos_weight: 50       # cap on the rare-class loss weight (see train.compute_pos_weight)
@@ -44,6 +54,7 @@ postprocess:
   # Same values as the official sn-spotting NetVLAD++ baseline (NMS_window=30, NMS_threshold=0.0).
   nms_window_seconds: 30   # keep one detection per class per 30 s (±15 s around each peak)
   eval_threshold: 0.0      # for mAP keep every NMS peak; the reel uses highlights.yaml thresholds
+  smooth_seconds: 0.0      # moving-average width before NMS (0 = off); tune with `make eval --set`
 
 eval:
   val_metric: loose        # average-mAP computed on the validation set after each epoch

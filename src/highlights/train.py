@@ -9,8 +9,15 @@
     # Smoke test on real data: 2 games per split
     python -m highlights.train --config configs/spotting.yaml --max-games 2 --max-steps 20
 
-The best checkpoint (lowest validation loss for now) is saved to
-``<checkpoint_dir>/best.pt``. Step 4 swaps that for the official average-mAP.
+After each epoch we compute validation loss *and* the official SoccerNet average-mAP on
+the validation games. The best checkpoint is chosen by val average-mAP and saved to
+``<checkpoint_dir>/best.pt``.
+
+Why choose by mAP and not by loss? Loss measures "are the per-window probabilities
+right?", but what we care about is "are the spotted events at the right time, ranked
+sensibly?". The two usually move together, but not always. A model can lower its loss by
+being slightly more confident everywhere without finding a single extra goal. mAP is the
+number we report, so it's the number we select on.
 """
 
 from __future__ import annotations
@@ -30,11 +37,13 @@ from torch.utils.data import DataLoader
 from highlights.config import load_config
 from highlights.data.dataset import (
     NUM_CLASSES,
+    HalfMatch,
     SpottingWindowDataset,
     list_games,
     load_halves,
     make_synthetic_halves,
 )
+from highlights.evaluate import official_average_map, predict_halves
 from highlights.models.spotting import build_model
 
 
@@ -64,8 +73,11 @@ def pick_device(requested: str | None) -> torch.device:
 
 def build_datasets(
     cfg: dict[str, Any], synthetic: bool, max_games: int | None
-) -> tuple[SpottingWindowDataset, SpottingWindowDataset]:
-    """Create the train and validation window datasets from config."""
+) -> tuple[SpottingWindowDataset, SpottingWindowDataset, list[HalfMatch]]:
+    """Create the train and validation window datasets from config.
+
+    Also returns the raw validation halves, which the per-epoch mAP evaluation needs.
+    """
     fps = cfg["features"]["fps"]
     ds_kwargs = dict(
         fps=fps,
@@ -84,8 +96,10 @@ def build_datasets(
             games = [g for s in cfg["splits"][name] for g in list_games(s)]
             halves[name] = load_halves(root, games[:max_games] if max_games else games, feat)
         train_halves, val_halves = halves["train"], halves["valid"]
-    return SpottingWindowDataset(train_halves, **ds_kwargs), SpottingWindowDataset(
-        val_halves, **ds_kwargs
+    return (
+        SpottingWindowDataset(train_halves, **ds_kwargs),
+        SpottingWindowDataset(val_halves, **ds_kwargs),
+        val_halves,
     )
 
 
@@ -132,13 +146,32 @@ def run_epoch(
     return total / max(steps, 1), steps
 
 
+def validation_map(
+    model: nn.Module,
+    cfg: dict[str, Any],
+    val_halves: list[HalfMatch],
+    device: torch.device,
+    synthetic: bool,
+) -> float:
+    """Average-mAP on the validation halves, using the official SoccerNet scorer."""
+    pp, metric = cfg["postprocess"], cfg["eval"]["val_metric"]
+    preds = predict_halves(
+        model, val_halves, cfg["features"]["fps"], cfg["model"]["window_seconds"],
+        pp["nms_window_seconds"], pp["eval_threshold"], device, cfg["train"]["batch_size"],
+    )
+    labels_root = None if synthetic else cfg["paths"]["soccernet_dir"]
+    results = official_average_map(val_halves, preds, (metric,), labels_root,
+                                   cfg["features"]["fps"])
+    return results[metric]["a_mAP"]
+
+
 def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     """Full training loop. Returns a summary dict (also written to history.json)."""
     tcfg = cfg["train"]
     set_seed(tcfg["seed"])
     device = pick_device(args.device)
 
-    train_ds, val_ds = build_datasets(cfg, args.synthetic, args.max_games)
+    train_ds, val_ds, val_halves = build_datasets(cfg, args.synthetic, args.max_games)
     workers = 0 if args.synthetic else tcfg["num_workers"]
     train_loader = DataLoader(
         train_ds, batch_size=tcfg["batch_size"], shuffle=True, num_workers=workers
@@ -157,8 +190,10 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
 
     out_dir = Path(args.checkpoint_dir or cfg["paths"]["checkpoint_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    best_val, history, steps_done = float("inf"), [], 0
-    epochs = tcfg["epochs"]
+    epochs, every = tcfg["epochs"], cfg["eval"]["every_n_epochs"]
+    metric = cfg["eval"]["val_metric"]
+    # Higher mAP is better. -inf means "nothing saved yet", so the first epoch always saves.
+    best_map, best_epoch, history, steps_done = float("-inf"), 0, [], 0
 
     for epoch in range(1, epochs + 1):
         t0 = time.time()
@@ -166,24 +201,32 @@ def train(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         train_loss, n = run_epoch(model, train_loader, loss_fn, device, optimizer, remaining)
         steps_done += n
         val_loss, _ = run_epoch(model, val_loader, loss_fn, device)
-        history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss})
+        stop = args.max_steps is not None and steps_done >= args.max_steps
+        # Always evaluate on the final epoch so a checkpoint is guaranteed to exist.
+        do_map = epoch % every == 0 or stop or epoch == epochs
+        val_map = validation_map(model, cfg, val_halves, device, args.synthetic) if do_map else None
+        history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss,
+                        f"val_{metric}_avg_mAP": val_map})
+        map_str = f" val_{metric}_mAP={100 * val_map:.2f}" if val_map is not None else ""
         print(
             f"epoch {epoch}/{epochs} train_loss={train_loss:.4f} "
-            f"val_loss={val_loss:.4f} ({time.time() - t0:.1f}s)"
+            f"val_loss={val_loss:.4f}{map_str} ({time.time() - t0:.1f}s)"
         )
-        if val_loss < best_val:
-            best_val = val_loss
+        if val_map is not None and val_map > best_map:
+            best_map, best_epoch = val_map, epoch
             torch.save(
                 {"model_state": model.state_dict(), "config": cfg, "epoch": epoch,
-                 "val_loss": val_loss},
+                 "val_loss": val_loss, f"val_{metric}_avg_mAP": val_map},
                 out_dir / "best.pt",
             )
-        if args.max_steps is not None and steps_done >= args.max_steps:
+        if stop:
             break
 
-    summary = {"best_val_loss": best_val, "steps": steps_done, "history": history}
+    summary = {f"best_val_{metric}_avg_mAP": best_map, "best_epoch": best_epoch,
+               "steps": steps_done, "history": history}
     (out_dir / "history.json").write_text(json.dumps(summary, indent=2))
-    print(f"best val_loss={best_val:.4f}; checkpoint at {out_dir / 'best.pt'}")
+    print(f"best val {metric} average-mAP={100 * best_map:.2f} (epoch {best_epoch}); "
+          f"checkpoint at {out_dir / 'best.pt'}")
     return summary
 
 

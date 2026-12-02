@@ -3,6 +3,7 @@ paths:
   soccernet_dir: data/soccernet
   checkpoint_dir: models
   results_dir: results
+  predictions_dir: outputs/predictions   # official-format results_spotting.json per game
 
 features:
   # SoccerNet pre-extracted ResNet-152 features, PCA-reduced to 512 dims, at 2 fps.
@@ -34,8 +35,13 @@ train:
   num_workers: 2
 
 postprocess:
-  nms_window_seconds: 20   # suppress same-class detections within this window
-  default_threshold: 0.5
+  # Same values as the official sn-spotting NetVLAD++ baseline (NMS_window=30, NMS_threshold=0.0).
+  nms_window_seconds: 30   # keep one detection per class per 30 s (±15 s around each peak)
+  eval_threshold: 0.0      # for mAP keep every NMS peak; the reel uses highlights.yaml thresholds
+
+eval:
+  val_metric: loose        # average-mAP computed on the validation set after each epoch
+  every_n_epochs: 1        # val mAP needs inference over every val frame; raise to save time
 
 logging:
   wandb: false

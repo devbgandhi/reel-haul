@@ -1,0 +1,9 @@
+# Hugging Face Space (CPU). CPU-only torch wheels keep the image small.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+keras>=3
+h5py
+numpy
+pyyaml
+opencv-python-headless
+gradio

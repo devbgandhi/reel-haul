@@ -1,4 +1,9 @@
 # Which spotted events become part of the reel, and how much context around each.
+# pre/post: seconds of video before/after the event. threshold: minimum model confidence
+# (sigmoid score) for the event to make the reel. Raise it to get fewer false alarms.
+model:
+  checkpoint: models/best.pt   # trained on Kaggle; download it from the notebook output
+
 classes:
   Goal:              {pre: 10, post: 8, threshold: 0.5}
   Penalty:           {pre: 6,  post: 8, threshold: 0.5}
@@ -13,4 +18,6 @@ reel:
   stream_copy: true        # fast, but cuts snap to keyframes; set false for frame-accurate re-encode
 
 app:
+  # Feature extraction runs ~0.3 s per sampled frame on a laptop CPU, likely slower on the
+  # free Spaces CPU. 10 min of video = 1200 frames, i.e. several minutes of processing.
   max_upload_minutes: 10

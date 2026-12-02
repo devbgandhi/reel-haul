@@ -5,7 +5,7 @@ HL_CFG ?= configs/highlights.yaml
 # hidden, and Python 3.13+ then silently skips it.
 export PYTHONPATH := src
 
-.PHONY: install data pca train smoke eval extract demo test test-fast lint format
+.PHONY: install data pca train smoke eval extract reel demo test test-fast lint format
 
 install:
 	$(PY) -m pip install -e ".[train,video,app,dev]"
@@ -27,6 +27,9 @@ eval:
 
 extract:  ## make extract VIDEO=path/to/match.mp4
 	$(PY) -m highlights.features.extract $(VIDEO) --config $(SPOT_CFG)
+
+reel:  ## make reel VIDEO=path/to/match.mp4 → outputs/<name>/reel.mp4 + events.json
+	$(PY) -m highlights.pipeline $(VIDEO) --config $(SPOT_CFG) --highlights-config $(HL_CFG)
 
 demo:
 	$(PY) app/gradio_app.py

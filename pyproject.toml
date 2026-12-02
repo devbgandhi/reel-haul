@@ -16,7 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 train = ["torch", "SoccerNet", "wandb", "scikit-learn"]
-video = ["opencv-python-headless", "ffmpeg-python"]
+video = ["opencv-python-headless", "keras>=3", "h5py"]
 app = ["gradio"]
 dev = ["pytest", "ruff"]
 
@@ -26,6 +26,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["slow: runs the real ResNet-152 (downloads ~240 MB of weights once)"]
 
 [tool.ruff]
 line-length = 100

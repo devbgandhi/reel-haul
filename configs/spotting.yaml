@@ -11,6 +11,12 @@ features:
   file_name: ResNET_TF2_PCA512.npy
   fps: 2
   dim: 512
+  # Raw-video extraction must reproduce SoccerNet's exactly (see features/extract.py).
+  extractor:
+    pca_file: models/pca_512_TF2.npz   # converted from the official pickles by `make pca`
+    pca_url: https://raw.githubusercontent.com/SoccerNet/sn-spotting/main/Features/pca_512_TF2.pkl
+    average_url: https://raw.githubusercontent.com/SoccerNet/sn-spotting/main/Features/average_512_TF2.pkl
+    batch_size: 32                     # frames per ResNet forward pass
 
 splits:
   train: [train]

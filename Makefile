@@ -1,14 +1,20 @@
 PY ?= python
 SPOT_CFG ?= configs/spotting.yaml
 HL_CFG ?= configs/highlights.yaml
+# Import from src/ directly. Some macOS setups flag the editable-install .pth file as
+# hidden, and Python 3.13+ then silently skips it.
+export PYTHONPATH := src
 
-.PHONY: install data train smoke eval demo test lint format
+.PHONY: install data pca train smoke eval extract demo test test-fast lint format
 
 install:
 	$(PY) -m pip install -e ".[train,video,app,dev]"
 
 data:
 	$(PY) -m highlights.data.download --config $(SPOT_CFG)
+
+pca:  ## download SoccerNet's PCA pickles once, convert to a safe .npz
+	$(PY) -m highlights.features.pca --config $(SPOT_CFG)
 
 train:
 	$(PY) -m highlights.train --config $(SPOT_CFG)
@@ -19,11 +25,17 @@ smoke:  ## CPU smoke test on synthetic data (no download needed)
 eval:
 	$(PY) -m highlights.evaluate --config $(SPOT_CFG)
 
+extract:  ## make extract VIDEO=path/to/match.mp4
+	$(PY) -m highlights.features.extract $(VIDEO) --config $(SPOT_CFG)
+
 demo:
 	$(PY) app/gradio_app.py
 
 test:
 	$(PY) -m pytest -q
+
+test-fast:  ## skip tests that run the real ResNet-152
+	$(PY) -m pytest -q -m "not slow"
 
 lint:
 	ruff check src tests app

@@ -20,3 +20,17 @@ def test_netvladpp_logits_shape_and_gradients() -> None:
 def test_build_model_from_config() -> None:
     cfg = {"features": {"dim": 8}, "model": {"name": "netvladpp", "vocab_size": 8}}
     assert isinstance(build_model(cfg), NetVLADPlusPlus)
+
+
+def test_transformer_logits_shape_and_gradients() -> None:
+    from highlights.models.spotting import TemporalTransformer
+
+    cfg = {"features": {"dim": 8, "fps": 2},
+           "model": {"name": "transformer", "window_seconds": 30,
+                     "transformer": {"d_model": 16, "num_layers": 1, "num_heads": 2}}}
+    model = build_model(cfg)
+    assert isinstance(model, TemporalTransformer)
+    logits = model(torch.randn(2, 60, 8))  # 30 s window at 2 fps
+    assert logits.shape == (2, 17)
+    logits.sum().backward()
+    assert all(p.grad is not None for p in model.parameters())

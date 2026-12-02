@@ -60,3 +60,23 @@ def test_synthetic_halves_have_events() -> None:
     halves = make_synthetic_halves(num_halves=2, num_frames=100, dim=16, events_per_half=3)
     assert len(halves) == 2
     assert all(h.features.shape == (100, 16) and len(h.events) == 3 for h in halves)
+
+
+def test_gaussian_targets_peak_on_event_and_fade() -> None:
+    from highlights.data.dataset import gaussian_window_targets
+
+    frame_t = events_to_frame_targets([GOAL], half=1, num_frames=40, fps=2)  # goal at frame 20
+    g = gaussian_window_targets(frame_t, radius_frames=4)[:, 2]
+    assert g[20] == 1.0
+    assert 0 < g[24] < g[22] < g[20]  # fades with distance
+    assert g[25] == 0 and g[15] == 0  # zero outside the radius
+    assert np.allclose(g[16:25], g[16:25][::-1])  # symmetric
+
+
+def test_dataset_rejects_unknown_target_shape() -> None:
+    import pytest
+
+    feats = np.zeros((10, 4), np.float32)
+    with pytest.raises(ValueError, match="target_shape"):
+        SpottingWindowDataset([HalfMatch(feats, [], 1, "g")], fps=2, window_seconds=5,
+                              target_radius_seconds=2, stride_seconds=1, target_shape="box")

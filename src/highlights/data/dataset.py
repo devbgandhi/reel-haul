@@ -80,6 +80,31 @@ def window_targets(frame_targets: np.ndarray, radius_frames: int) -> np.ndarray:
     return ((cumsum[hi] - cumsum[lo]) > 0).astype(np.float32)
 
 
+def gaussian_window_targets(frame_targets: np.ndarray, radius_frames: int) -> np.ndarray:
+    """Soft version of ``window_targets``: 1.0 exactly on the event, fading with distance.
+
+    Why: with hard targets, a window centred 0.5 s from a goal and one 2 s away are both
+    "100% goal", so the model has no reason to prefer the exact moment. That costs
+    precision on the *tight* metric (±1 s). A Gaussian (σ = radius / 2) says "the closer,
+    the more goal":
+
+        distance:  0 s   0.5 s   1 s    1.5 s   2 s    >2 s
+        target:    1.00  0.88    0.61   0.32    0.14   0      (radius 2 s at 2 fps)
+
+    BCE works fine with soft targets between 0 and 1.
+    """
+    n, c = frame_targets.shape
+    out = np.zeros((n, c), dtype=np.float32)
+    sigma = max(radius_frames / 2, 1e-6)
+    offsets = np.arange(-radius_frames, radius_frames + 1)
+    bump = np.exp(-0.5 * (offsets / sigma) ** 2).astype(np.float32)
+    for frame, cls in zip(*np.nonzero(frame_targets), strict=True):
+        lo, hi = max(0, frame - radius_frames), min(n, frame + radius_frames + 1)
+        seg = bump[lo - (frame - radius_frames) : hi - (frame - radius_frames)]
+        out[lo:hi, cls] = np.maximum(out[lo:hi, cls], seg)  # overlapping events: keep the max
+    return out
+
+
 def pad_features(features: np.ndarray, window_frames: int) -> np.ndarray:
     """Zero-pad the start and end so every frame (even the first) can be a window centre.
 
@@ -116,6 +141,7 @@ class SpottingWindowDataset(Dataset):
         window_seconds: float,
         target_radius_seconds: float,
         stride_seconds: float,
+        target_shape: str = "hard",
     ) -> None:
         self.window_frames = int(round(window_seconds * fps))
         radius_frames = int(round(target_radius_seconds * fps))
@@ -128,7 +154,12 @@ class SpottingWindowDataset(Dataset):
             n = len(h.features)
             self.padded.append(pad_features(h.features.astype(np.float32), self.window_frames))
             frame_t = events_to_frame_targets(h.events, h.half, n, fps)
-            self.targets.append(window_targets(frame_t, radius_frames))
+            if target_shape == "gaussian":
+                self.targets.append(gaussian_window_targets(frame_t, radius_frames))
+            elif target_shape == "hard":
+                self.targets.append(window_targets(frame_t, radius_frames))
+            else:
+                raise ValueError(f"target_shape must be 'hard' or 'gaussian', got {target_shape!r}")
             centres = np.arange(0, n, stride)
             index.append(np.stack([np.full_like(centres, i), centres], axis=1))
         # (num_windows, 2) array of (half index, centre frame); compact even for 1M+ windows.

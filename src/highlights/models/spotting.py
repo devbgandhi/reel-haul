@@ -83,6 +83,56 @@ class NetVLADPlusPlus(nn.Module):
         return self.head(self.dropout(pooled))
 
 
+class TemporalTransformer(nn.Module):
+    """Small transformer encoder over the window. (B, T, D) -> (B, num_classes) logits.
+
+    How it differs from NetVLAD++: NetVLAD++ pools frames as an *unordered* bag on each
+    side of the centre, so it knows "there was a celebration after the centre" but not
+    whether it came 1 s or 7 s after. Self-attention with position embeddings lets every
+    frame look at every other frame *and* know where it sits in time, e.g. "ball near the
+    goal at -2 s, then players running together at +3 s, then a replay at +10 s". That
+    ordering is useful for longer windows (e.g. 30 s), where NetVLAD++'s two bags get
+    blurry.
+
+    The cost: more parameters and less inductive bias, so it can overfit 300 training
+    games. That's why it's an option to compare on validation mAP, not the default.
+
+    Readout: the centre frame's output token (the question is "what happens at the
+    centre?") concatenated with the mean over all tokens (overall context).
+    """
+
+    def __init__(
+        self,
+        input_dim: int = 512,
+        num_classes: int = 17,
+        window_frames: int = 30,
+        d_model: int = 256,
+        num_layers: int = 2,
+        num_heads: int = 4,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.proj = nn.Linear(input_dim, d_model)
+        # One learned vector per position in the window: tells the model "this frame is
+        # 3 s before the centre" (attention by itself is order-blind).
+        self.pos = nn.Parameter(torch.zeros(1, window_frames, d_model))
+        nn.init.trunc_normal_(self.pos, std=0.02)
+        layer = nn.TransformerEncoderLayer(
+            d_model, num_heads, dim_feedforward=2 * d_model, dropout=dropout,
+            batch_first=True, norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(layer, num_layers, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
+        self.head = nn.Linear(2 * d_model, num_classes)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.proj(x) + self.pos[:, : x.shape[1]]
+        h = self.norm(self.encoder(h))
+        centre = h[:, x.shape[1] // 2]
+        return self.head(self.dropout(torch.cat([centre, h.mean(dim=1)], dim=-1)))
+
+
 def build_model(cfg: dict[str, Any], num_classes: int = 17) -> nn.Module:
     """Create the model named in ``cfg["model"]["name"]``."""
     m = cfg["model"]
@@ -93,4 +143,15 @@ def build_model(cfg: dict[str, Any], num_classes: int = 17) -> nn.Module:
             vocab_size=m["vocab_size"],
             dropout=m.get("dropout", 0.4),
         )
-    raise ValueError(f"Unknown model name: {m['name']!r} (supported: 'netvladpp')")
+    if m["name"] == "transformer":
+        t = m.get("transformer", {})
+        return TemporalTransformer(
+            input_dim=cfg["features"]["dim"],
+            num_classes=num_classes,
+            window_frames=int(round(m["window_seconds"] * cfg["features"]["fps"])),
+            d_model=t.get("d_model", 256),
+            num_layers=t.get("num_layers", 2),
+            num_heads=t.get("num_heads", 4),
+            dropout=t.get("dropout", 0.2),
+        )
+    raise ValueError(f"Unknown model name: {m['name']!r} (supported: 'netvladpp', 'transformer')")

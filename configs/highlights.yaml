@@ -4,6 +4,10 @@
 model:
   checkpoint: models/best.pt   # trained on Kaggle; download it from the notebook output
 
+# If this file exists (written by `make tune`), its validation-tuned thresholds replace the
+# hand-set `threshold` values below for every class where the target precision was reachable.
+thresholds_file: results/tuned_thresholds.json
+
 classes:
   Goal:              {pre: 10, post: 8, threshold: 0.5}
   Penalty:           {pre: 6,  post: 8, threshold: 0.5}

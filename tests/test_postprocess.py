@@ -55,3 +55,17 @@ def test_score_curves_one_row_per_frame() -> None:
     scores = score_curves(Mean(), feats, window_frames=30, batch_size=16)
     assert scores.shape == (50, 17)
     assert ((scores >= 0) & (scores <= 1)).all()
+
+
+def test_smoothing_removes_lone_spike_but_keeps_real_bump() -> None:
+    from highlights.postprocess import smooth_scores
+
+    scores = np.zeros((100, 17), dtype=np.float32)
+    scores[20, GOAL] = 0.9  # one-frame noise spike
+    scores[60:66, GOAL] = 0.8  # 3 s of consistent evidence
+    smoothed = smooth_scores(scores, window_frames=4)
+    assert smoothed.shape == scores.shape
+    assert smoothed[20, GOAL] < 0.25  # spike diluted
+    assert smoothed[62, GOAL] > 0.75  # real bump survives
+    dets = spot_events(scores, fps=2, nms_window_seconds=30, thresholds=0.5, smooth_seconds=2)
+    assert [d.seconds for d in dets] == [31.0]  # only the real event, frame 62 = 31 s

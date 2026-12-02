@@ -93,3 +93,16 @@ def test_unreadable_file_rejected(tmp_path) -> None:
     bad.write_text("not a video")
     with pytest.raises(VideoRejected, match="Couldn't read"):
         validate_video(bad, max_minutes=10)
+
+
+def test_reel_thresholds_prefer_tuned_file(tmp_path) -> None:
+    from highlights.pipeline import reel_thresholds
+
+    _, hl = _cfgs()
+    tuned = tmp_path / "tuned.json"
+    tuned.write_text(json.dumps({"classes": {"Goal": {"threshold": 0.33},
+                                             "Red card": {"threshold": None}}}))
+    hl["thresholds_file"] = str(tuned)
+    thr = reel_thresholds(hl)
+    assert thr["Goal"] == 0.33  # tuned value wins
+    assert thr["Red card"] == hl["classes"]["Red card"]["threshold"]  # unreachable → YAML

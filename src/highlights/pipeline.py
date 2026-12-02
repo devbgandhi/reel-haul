@@ -12,6 +12,7 @@ seconds from the start of the file.
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -23,7 +24,7 @@ import torch
 from torch import nn
 
 from highlights.config import load_config
-from highlights.evaluate import load_checkpoint
+from highlights.evaluate import load_checkpoint, window_seconds_for
 from highlights.features.extract import (
     ConsistencyReport,
     check_consistency,
@@ -50,6 +51,22 @@ class PipelineResult:
     detections: list[Detection]  # every highlight-class detection above threshold
     consistency: ConsistencyReport
     timings: dict[str, float] = field(default_factory=dict)
+
+
+def reel_thresholds(hl_cfg: dict[str, Any]) -> dict[str, float]:
+    """Per-class reel thresholds: validation-tuned values where available, else the YAML.
+
+    ``make tune`` writes ``thresholds_file`` (see ``evaluate.tune_thresholds``). A class whose
+    target precision was unreachable on validation keeps its hand-set YAML value.
+    """
+    out = {name: float(c["threshold"]) for name, c in hl_cfg["classes"].items()}
+    path = hl_cfg.get("thresholds_file")
+    if path and Path(path).exists():
+        tuned = json.loads(Path(path).read_text())["classes"]
+        for name, r in tuned.items():
+            if name in out and r.get("threshold") is not None:
+                out[name] = float(r["threshold"])
+    return out
 
 
 def validate_video(path: str | Path, max_minutes: float | None) -> float:
@@ -105,12 +122,13 @@ def run_pipeline(
     say(0.8, "Spotting events")
     t = time.time()
     fps = spot_cfg["features"]["fps"]
-    window_frames = int(round(spot_cfg["model"]["window_seconds"] * fps))
+    window_frames = int(round(window_seconds_for(model, spot_cfg) * fps))
     scores = score_curves(model, feats, window_frames, next(model.parameters()).device)
     classes = hl_cfg["classes"]
-    thresholds = class_thresholds({name: c["threshold"] for name, c in classes.items()})
-    detections = spot_events(scores, fps, spot_cfg["postprocess"]["nms_window_seconds"],
-                             thresholds, half=1)
+    thresholds = class_thresholds(reel_thresholds(hl_cfg))
+    pp = spot_cfg["postprocess"]
+    detections = spot_events(scores, fps, pp["nms_window_seconds"], thresholds, half=1,
+                             smooth_seconds=pp.get("smooth_seconds", 0.0))
     timings["spotting"] = time.time() - t
 
     # 3. Cut and join clips.

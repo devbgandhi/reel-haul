@@ -31,10 +31,11 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch import nn
 
-from highlights.config import load_config
+from highlights.config import apply_overrides, load_config
 from highlights.data.dataset import NUM_CLASSES, HalfMatch, list_games, load_halves
 from highlights.data.labels import CLASSES_V2, Event
 from highlights.models.spotting import build_model
@@ -105,13 +106,16 @@ def predict_halves(
     threshold: float,
     device: torch.device | str = "cpu",
     batch_size: int = 256,
+    smooth_seconds: float = 0.0,
 ) -> dict[str, list[Detection]]:
     """Score every frame of every half, run NMS, and group detections by game name."""
     window_frames = int(round(window_seconds * fps))
     by_game: dict[str, list[Detection]] = defaultdict(list)
     for h in halves:
         scores = score_curves(model, h.features, window_frames, device, batch_size)
-        by_game[h.name].extend(spot_events(scores, fps, nms_window_seconds, threshold, h.half))
+        by_game[h.name].extend(
+            spot_events(scores, fps, nms_window_seconds, threshold, h.half, smooth_seconds)
+        )
     return dict(by_game)
 
 
@@ -182,6 +186,72 @@ def official_average_map(
 
 
 # ---------------------------------------------------------------------------
+# Reel thresholds tuned on validation
+# ---------------------------------------------------------------------------
+
+
+def tune_thresholds(
+    halves: Sequence[HalfMatch],
+    predictions: dict[str, list[Detection]],
+    classes: Iterable[str],
+    target_precision: float = 0.8,
+    tolerance_seconds: float = 5.0,
+    min_detections: int = 5,
+) -> dict[str, dict[str, float | int | None]]:
+    """Per class, the lowest confidence threshold whose detections are still
+    ``target_precision`` correct on the validation games.
+
+    Why not just mAP? mAP rewards a good *ranking* but never commits to a cut-off. The reel
+    has to: "show this goal or not?". Hand-picking 0.5 per class is a guess. Here we measure:
+
+        Goal detections sorted by confidence:  0.97 ✓  0.95 ✓  0.91 ✓  0.80 ✗  0.74 ✓  0.60 ✗ ...
+        precision of the top k:                1.00   1.00   1.00   0.75   0.80   0.67
+        target 0.8 → keep the top 5 → threshold 0.74
+
+    A detection is correct if it's within ``tolerance_seconds`` of a real, not-yet-matched
+    event of the same class (5 s: close enough that the padded clip still shows the moment).
+    Lower thresholds = more events in the reel (recall), higher = fewer false ones (precision).
+
+    Returns {class: {threshold, precision, recall, num_events}}. ``threshold`` is None if the
+    target precision is never reached with at least ``min_detections`` detections.
+    """
+    out: dict[str, dict[str, float | int | None]] = {}
+    for name in classes:
+        gt: dict[tuple[str, int], list[float]] = defaultdict(list)
+        for h in halves:
+            gt[(h.name, h.half)] = [e.seconds for e in h.events
+                                    if e.label == name and e.half == h.half]
+        total = sum(len(v) for v in gt.values())
+        dets = sorted(
+            ((g, d) for g, ds in predictions.items() for d in ds if d.label == name),
+            key=lambda gd: gd[1].confidence, reverse=True,
+        )
+        used: set[tuple[str, int, int]] = set()
+        tp = np.zeros(len(dets))
+        for i, (game, d) in enumerate(dets):
+            candidates = [(abs(t - d.seconds), j) for j, t in enumerate(gt[(game, d.half)])
+                          if (game, d.half, j) not in used
+                          and abs(t - d.seconds) <= tolerance_seconds]
+            if candidates:
+                used.add((game, d.half, min(candidates)[1]))
+                tp[i] = 1
+        k_all = np.arange(1, len(dets) + 1)
+        precision = np.cumsum(tp) / k_all if len(dets) else np.array([])
+        ok = np.flatnonzero((precision >= target_precision) & (k_all >= min_detections))
+        if len(ok) == 0:
+            out[name] = {"threshold": None, "precision": None, "recall": 0.0, "num_events": total}
+            continue
+        k = int(ok[-1])  # the longest prefix that still meets the target → most recall
+        out[name] = {
+            "threshold": round(float(dets[k][1].confidence), 4),
+            "precision": round(float(precision[k]), 4),
+            "recall": round(float(tp[: k + 1].sum() / max(total, 1)), 4),
+            "num_events": total,
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Results table
 # ---------------------------------------------------------------------------
 
@@ -224,12 +294,20 @@ def load_checkpoint(path: str | Path, device: torch.device | str = "cpu") -> nn.
     """Rebuild the model from the config stored *inside* the checkpoint, then load weights.
 
     Using the checkpoint's own config (not the current YAML) guarantees the architecture
-    matches the weights even if someone edits ``configs/spotting.yaml`` later.
+    matches the weights even if someone edits ``configs/spotting.yaml`` later. The config
+    is kept on the model as ``model.train_config``; see ``window_seconds_for``.
     """
     ckpt = torch.load(path, map_location=device)
     model = build_model(ckpt["config"], NUM_CLASSES).to(device)
     model.load_state_dict(ckpt["model_state"])
+    model.train_config = ckpt["config"]
     return model.eval()
+
+
+def window_seconds_for(model: nn.Module, cfg: dict[str, Any]) -> float:
+    """The window length the model was *trained* with. Example: a transformer trained on
+    30 s windows must be fed 30 s windows, even if spotting.yaml now says 15."""
+    return getattr(model, "train_config", cfg)["model"]["window_seconds"]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -240,12 +318,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--split", default="test", choices=["train", "valid", "test"])
     p.add_argument("--max-games", type=int, default=None, help="only N games (quick check)")
     p.add_argument("--device", default=None)
+    p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                   help="config overrides, e.g. --set postprocess.smooth_seconds=2")
+    p.add_argument("--tune-thresholds", action="store_true",
+                   help="instead of mAP, pick reel thresholds per class (use --split valid)")
+    p.add_argument("--target-precision", type=float, default=0.8)
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> dict[str, dict[str, Any]]:
     args = parse_args(argv)
-    cfg = load_config(args.config)
+    cfg = apply_overrides(load_config(args.config), args.set)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     ckpt = args.checkpoint or Path(cfg["paths"]["checkpoint_dir"]) / "best.pt"
     model = load_checkpoint(ckpt, device)
@@ -257,23 +340,38 @@ def main(argv: list[str] | None = None) -> dict[str, dict[str, Any]]:
 
     pp = cfg["postprocess"]
     preds = predict_halves(
-        model, halves, cfg["features"]["fps"], cfg["model"]["window_seconds"],
+        model, halves, cfg["features"]["fps"], window_seconds_for(model, cfg),
         pp["nms_window_seconds"], pp["eval_threshold"], device, cfg["train"]["batch_size"],
+        pp.get("smooth_seconds", 0.0),
     )
+    out = Path(cfg["paths"]["results_dir"])
+    out.mkdir(parents=True, exist_ok=True)
+    highlight_cfg = load_config(args.highlights_config)
+
+    if args.tune_thresholds:
+        tuned = tune_thresholds(halves, preds, highlight_cfg["classes"], args.target_precision)
+        path = Path(highlight_cfg.get("thresholds_file", out / "tuned_thresholds.json"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"split": args.split, "target_precision":
+                                    args.target_precision, "classes": tuned}, indent=2))
+        for name, r in tuned.items():
+            thr = "not reachable" if r["threshold"] is None else f"{r['threshold']:.3f}"
+            print(f"{name:<18} threshold={thr:<14} precision={r['precision']} "
+                  f"recall={r['recall']} ({r['num_events']} events)")
+        print(f"wrote {path}")
+        return {"thresholds": tuned}
+
     write_predictions(preds, Path(cfg["paths"]["predictions_dir"]) / args.split)
     results = official_average_map(halves, preds, ("loose", "tight"), root,
                                    cfg["features"]["fps"])
-
-    out = Path(cfg["paths"]["results_dir"])
-    out.mkdir(parents=True, exist_ok=True)
     (out / f"metrics_{args.split}.json").write_text(json.dumps(results, indent=2))
-    highlight = set(load_config(args.highlights_config)["classes"])
-    (out / "results_table.md").write_text(
-        results_markdown(results, args.split, len(games), highlight)
-    )
+    if args.split == "test":  # the committed table reports the test split only
+        (out / "results_table.md").write_text(
+            results_markdown(results, args.split, len(games), set(highlight_cfg["classes"]))
+        )
+        print(f"wrote {out / 'results_table.md'}")
     for m, r in results.items():
         print(f"{args.split} {m} average-mAP: {100 * r['a_mAP']:.2f}")
-    print(f"wrote {out / 'results_table.md'}")
     return results
 
 

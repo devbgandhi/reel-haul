@@ -41,3 +41,33 @@ def test_results_markdown_has_all_classes() -> None:
     assert "| loose | 50.00 |" in md
     assert "**Goal**" in md and "Throw-in" in md
     json.dumps(res)  # results must stay JSON-serialisable for metrics_<split>.json
+
+
+def test_tune_thresholds_picks_longest_prefix_meeting_precision() -> None:
+    from highlights.data.dataset import HalfMatch
+    from highlights.data.labels import Event
+    from highlights.evaluate import tune_thresholds
+
+    goals = [Event(1, t, "Goal", 2, True) for t in (100, 200, 300, 400, 500)]
+    halves = [HalfMatch(np.zeros((1200, 4)), goals, 1, "g")]
+    # confidence → correct?  .97 ✓ .95 ✓ .91 ✓ .80 ✗ .74 ✓ .60 ✗ .50 ✗
+    times_conf = [(100, .97), (201, .95), (299, .91), (650, .80), (403, .74), (700, .60),
+                  (800, .50)]
+    preds = {"g": [Detection(1, t, 2, "Goal", c) for t, c in times_conf]}
+    r = tune_thresholds(halves, preds, ["Goal"], target_precision=0.8, min_detections=3)["Goal"]
+    assert r["threshold"] == 0.74 and r["precision"] == 0.8 and r["recall"] == 0.8
+    strict = tune_thresholds(halves, preds, ["Goal"], target_precision=0.99, min_detections=3)
+    assert strict["Goal"]["threshold"] == 0.91  # top 3 are all correct
+    none = tune_thresholds(halves, {}, ["Goal"])["Goal"]
+    assert none["threshold"] is None and none["num_events"] == 5
+
+
+def test_duplicate_detection_counts_once() -> None:
+    from highlights.data.dataset import HalfMatch
+    from highlights.data.labels import Event
+    from highlights.evaluate import tune_thresholds
+
+    halves = [HalfMatch(np.zeros((10, 4)), [Event(1, 100, "Goal", 2, True)], 1, "g")]
+    preds = {"g": [Detection(1, 100, 2, "Goal", .9), Detection(1, 102, 2, "Goal", .8)]}
+    r = tune_thresholds(halves, preds, ["Goal"], target_precision=0.6, min_detections=1)
+    assert r["Goal"]["threshold"] == 0.9  # the second one hits an already-matched goal

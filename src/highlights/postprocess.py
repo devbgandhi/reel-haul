@@ -97,6 +97,25 @@ def nms_1d(scores: np.ndarray, window_frames: int, threshold: float) -> list[tup
     return kept
 
 
+def smooth_scores(scores: np.ndarray, window_frames: int) -> np.ndarray:
+    """Moving average over time, per class. ``window_frames`` <= 1 returns the input.
+
+    Why: raw score curves are jagged, e.g. 0.20, 0.85, 0.30, 0.80, 0.25 around one shot.
+    NMS then picks whichever spike is highest, which may be a second off the true moment,
+    and a lone noise spike can become a false detection. Averaging over ~1-2 s gives one
+    clean bump whose peak sits at the centre of the evidence. Too much smoothing blurs two
+    nearby events together, so the width is tuned on validation mAP.
+    """
+    if window_frames <= 1 or len(scores) == 0:
+        return scores
+    kernel = np.ones(window_frames, dtype=np.float64) / window_frames
+    # mode="same" keeps the length; edges are averaged with implicit zeros, which slightly
+    # lowers scores in the first/last second of a half, where nothing happens anyway.
+    return np.stack(
+        [np.convolve(scores[:, c], kernel, mode="same") for c in range(scores.shape[1])], axis=1
+    ).astype(np.float32)
+
+
 def class_thresholds(
     per_class: Mapping[str, float] | float, default: float = float("inf")
 ) -> np.ndarray:
@@ -124,8 +143,10 @@ def spot_events(
     nms_window_seconds: float,
     thresholds: np.ndarray | float,
     half: int = 1,
+    smooth_seconds: float = 0.0,
 ) -> list[Detection]:
     """Turn a (N, C) score array for one half into a chronological list of detections."""
+    scores = smooth_scores(scores, int(round(smooth_seconds * fps)))
     thr = np.broadcast_to(np.asarray(thresholds, dtype=np.float64), (scores.shape[1],))
     window_frames = int(round(nms_window_seconds * fps))
     detections = [
